@@ -1,0 +1,15 @@
+[project]
+name = "wcp-mcp"
+version = "0.1.0"
+description = "MCP server for WCP (Waveform Control Protocol) — control any WCP-compatible waveform viewer"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp[cli]>=1.0.0",
+]
+
+[project.scripts]
+wcp-mcp = "wcp_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
