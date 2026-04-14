@@ -22,6 +22,9 @@ class WcpBackend:
     """
 
     default_port: ClassVar[int | None] = None
+    # Map canonical command names to viewer-specific WCP command names.
+    # Subclasses override this for commands that differ.
+    command_aliases: ClassVar[dict[str, str]] = {}
 
     def __init__(self) -> None:
         self._reader: asyncio.StreamReader | None = None
@@ -61,6 +64,29 @@ class WcpBackend:
     async def _handshake(self) -> None:
         raise NotImplementedError
 
+    def _is_event(self, msg: dict) -> bool:
+        """Check if a message is an event (vs a response/greeting)."""
+        return msg.get("type") == "event"
+
+    def _is_error_response(self, msg: dict) -> bool:
+        """Check if a message is an error response."""
+        if msg.get("type") == "error":
+            return True
+        # JSON-RPC format: {"error": {...}, "id": N}
+        if "error" in msg and "id" in msg and "result" not in msg:
+            return True
+        return False
+
+    def _extract_error_message(self, msg: dict) -> str:
+        """Extract error message from an error response."""
+        if msg.get("type") == "error":
+            return msg.get("message", str(msg))
+        # JSON-RPC format
+        err = msg.get("error", {})
+        if isinstance(err, dict):
+            return err.get("message", str(err))
+        return str(err)
+
     # --- Connection ---
 
     async def connect(self, host: str, port: int) -> None:
@@ -95,7 +121,31 @@ class WcpBackend:
 
     # --- Command sending ---
 
-    async def send_command(self, cmd: str, **kwargs: object) -> dict:
+    def _resolve_command(self, cmd: str) -> str:
+        """Resolve a canonical command name to the viewer-specific WCP name."""
+        return self.command_aliases.get(cmd, cmd)
+
+    def has_capability(self, cmd: str) -> bool:
+        """Check if the viewer supports a command.
+
+        Checks both the canonical name and any alias.
+        """
+        resolved = self._resolve_command(cmd)
+        return cmd in self._capabilities or resolved in self._capabilities
+
+    async def send_command(
+        self, cmd: str, *, wait_event: str | None = None, **kwargs: object
+    ) -> dict:
+        """Send a WCP command and return the response.
+
+        Args:
+            cmd: Canonical command name (auto-resolved via command_aliases).
+            wait_event: If set, wait for this event after receiving the response.
+            **kwargs: Command parameters.
+
+        Raises:
+            WcpError: On connection error, timeout, or error response from viewer.
+        """
         if not self.running:
             raise WcpError("Not connected to a viewer")
 
@@ -105,19 +155,37 @@ class WcpBackend:
 
             self._drain_queue(self._response_queue)
 
-            msg = self._serialize_command(cmd, **kwargs)
+            resolved_cmd = self._resolve_command(cmd)
+            msg = self._serialize_command(resolved_cmd, **kwargs)
+            logger.info("WCP send: %s", msg)
             self._send_frame(msg)
             await self._writer.drain()
 
             try:
-                resp = await asyncio.wait_for(self._response_queue.get(), timeout=30.0)
+                resp = await asyncio.wait_for(
+                    self._recv_response(), timeout=30.0
+                )
             except asyncio.TimeoutError:
                 raise WcpError(f"Timeout waiting for response to '{cmd}'")
 
-            return resp
+            if self._is_error_response(resp):
+                raise WcpError(self._extract_error_message(resp))
 
-    def has_capability(self, cmd: str) -> bool:
-        return cmd in self._capabilities
+            logger.info("WCP resp for '%s': %s", cmd, resp)
+
+            if wait_event:
+                try:
+                    event = await asyncio.wait_for(
+                        self._event_queue.get(), timeout=30.0
+                    )
+                    logger.info("WCP event after %s: %s", cmd, event)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Timeout waiting for event '%s' after '%s'",
+                        wait_event, cmd,
+                    )
+
+            return resp
 
     # --- Internal ---
 
@@ -126,6 +194,24 @@ class WcpBackend:
         sep = self._frame_separator()
         data = json.dumps(obj).encode() + sep
         self._writer.write(data)
+
+    async def _recv_response(self, timeout: float = 30.0) -> dict:
+        """Read the next response from the queue, skipping events."""
+        deadline = asyncio.get_event_loop().time() + timeout
+        while True:
+            if self._connection_lost:
+                raise WcpError("Connection lost")
+            remaining = deadline - asyncio.get_event_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            msg = await asyncio.wait_for(
+                self._response_queue.get(), timeout=remaining
+            )
+            if self._is_event(msg):
+                # Stash events for later
+                await self._event_queue.put(msg)
+                continue
+            return msg
 
     async def _reader_loop(self) -> None:
         assert self._reader is not None
@@ -143,7 +229,7 @@ class WcpBackend:
                     frame, buf = buf.split(sep, 1)
                     msg = json.loads(frame)
                     logger.debug("WCP recv: %s", msg)
-                    if msg.get("type") == "event" or "method" not in msg and "result" not in msg and msg.get("type") == "event":
+                    if self._is_event(msg):
                         await self._event_queue.put(msg)
                     else:
                         await self._response_queue.put(msg)
@@ -171,7 +257,7 @@ class SurferBackend(WcpBackend):
     Protocol: \\0-framed, type/command message format, client sends greeting first.
     """
 
-    default_port: ClassVar[int | None] = None  # Must be specified or read from WCP_PORT env var
+    default_port: ClassVar[int | None] = None
 
     def _frame_separator(self) -> bytes:
         return b"\0"
@@ -223,9 +309,26 @@ class VaporViewBackend(WcpBackend):
         params = {k: v for k, v in kwargs.items() if v is not None}
         return {"method": cmd, "params": params, "id": self._msg_id}
 
+    def _is_event(self, msg: dict) -> bool:
+        # VaporView events: {"type": "event", "event": "..."}
+        # VaporView responses: {"result": {...}, "id": N} or {"error": {...}, "id": N}
+        return msg.get("type") == "event"
+
+    def _is_error_response(self, msg: dict) -> bool:
+        # JSON-RPC error: {"error": {...}, "id": N} (no "result" key)
+        return "error" in msg and "id" in msg and "result" not in msg
+
+    def _extract_error_message(self, msg: dict) -> str:
+        err = msg.get("error", {})
+        if isinstance(err, dict):
+            return err.get("message", str(err))
+        return str(err)
+
     def _parse_capabilities(self, greeting: dict) -> None:
         result = greeting.get("result", greeting)
-        self._capabilities = set(result.get("capabilities", result.get("commands", [])))
+        self._capabilities = set(
+            result.get("capabilities", result.get("commands", []))
+        )
 
     async def _handshake(self) -> None:
         self._msg_id += 1
@@ -267,6 +370,14 @@ class GtkwaveBackend(WcpBackend):
 
         self._viewer_name = resp.get("name", "GTKWave")
         self._parse_capabilities(resp)
+
+        # Send client greeting back (GTKWave accepts it)
+        client_greeting = {
+            "type": "greeting",
+            "version": "0",
+            "commands": ["waveforms_loaded"],
+        }
+        self._send_frame(client_greeting)
 
 
 BACKENDS: dict[str, type[WcpBackend]] = {

@@ -18,10 +18,17 @@ mcp = FastMCP("wcp")
 _backend: WcpBackend | None = None
 
 
+def _get_backend() -> WcpBackend | None:
+    if _backend is not None and _backend.running:
+        return _backend
+    return None
+
+
 def _require_backend() -> WcpBackend:
-    if _backend is None or not _backend.running:
+    b = _get_backend()
+    if b is None:
         raise WcpError("Not connected to a viewer. Use connect_viewer first.")
-    return _backend
+    return b
 
 
 def _check_cap(backend: WcpBackend, cmd: str) -> None:
@@ -33,6 +40,7 @@ def _check_cap(backend: WcpBackend, cmd: str) -> None:
 
 
 def _fmt(resp: dict) -> str:
+    """Format a WCP response for the user."""
     out = {k: v for k, v in resp.items() if k not in ("type", "command", "id")}
     if not out:
         return "OK"
@@ -42,6 +50,11 @@ def _fmt(resp: dict) -> str:
             return json.dumps(val, indent=2)
         return str(val)
     return json.dumps(out, indent=2)
+
+
+def _handle_error(e: WcpError) -> str:
+    """Convert WcpError to a user-facing error string."""
+    return f"Error: {e}"
 
 
 # ─── Connection management ───────────────────────────────────────
@@ -64,7 +77,7 @@ async def connect_viewer(
     if viewer not in BACKENDS:
         return f"Error: unknown viewer '{viewer}'. Choose from: {', '.join(BACKENDS)}"
 
-    if _backend and _backend.running:
+    if _backend is not None and _backend.running:
         await _backend.disconnect()
 
     backend_cls = BACKENDS[viewer]
@@ -77,7 +90,10 @@ async def connect_viewer(
             if port_str:
                 port = int(port_str)
             else:
-                return f"Error: no port specified for {viewer}. Set WCP_PORT env var or pass port=."
+                return (
+                    f"Error: no port specified for {viewer}. "
+                    f"Set WCP_PORT env var or pass port=."
+                )
 
     try:
         await _backend.connect(host, port)
@@ -97,8 +113,11 @@ async def disconnect_viewer() -> str:
     global _backend
     if _backend is None:
         return "Not connected"
-    await _backend.disconnect()
     name = _backend.viewer_name
+    try:
+        await _backend.disconnect()
+    except Exception:
+        pass
     _backend = None
     return f"Disconnected from {name}"
 
@@ -110,12 +129,13 @@ async def viewer_status() -> str:
     Returns the viewer name, connection state, and list of supported WCP commands.
     Use this to check which tools will work with the current viewer.
     """
-    if _backend is None or not _backend.running:
+    backend = _get_backend()
+    if backend is None:
         return "Not connected to any viewer"
     return json.dumps({
-        "viewer": _backend.viewer_name,
+        "viewer": backend.viewer_name,
         "connected": True,
-        "capabilities": sorted(_backend.capabilities),
+        "capabilities": sorted(backend.capabilities),
     }, indent=2)
 
 
@@ -126,22 +146,39 @@ async def viewer_status() -> str:
 async def load_waveform(path: str) -> str:
     """Load a waveform file into the viewer.
 
+    The viewer responds immediately with an acknowledgment, then sends a
+    waveforms_loaded event when the file is fully loaded. This tool waits
+    for that event before returning.
+
     Args:
         path: Absolute path to the waveform file (VCD, FST, GHW, etc.).
     """
-    backend = _require_backend()
-    _check_cap(backend, "load")
-    resp = await backend.send_command("load", source=os.path.abspath(path))
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "load")
+        abs_path = os.path.abspath(path)
+        if not os.path.isfile(abs_path):
+            return f"Error: file not found: {abs_path}"
+        resp = await backend.send_command(
+            "load", wait_event="waveforms_loaded", source=abs_path
+        )
+        return f"Loaded {abs_path}"
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
 async def reload_waveform() -> str:
     """Reload the currently loaded waveform file."""
-    backend = _require_backend()
-    _check_cap(backend, "reload")
-    resp = await backend.send_command("reload")
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "reload")
+        resp = await backend.send_command(
+            "reload", wait_event="waveforms_loaded"
+        )
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -151,10 +188,13 @@ async def add_signals(variables: list[str]) -> str:
     Args:
         variables: List of full hierarchical signal names (e.g. ["top.cpu.alu.result"]).
     """
-    backend = _require_backend()
-    _check_cap(backend, "add_variables")
-    resp = await backend.send_command("add_variables", variables=variables)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "add_variables")
+        resp = await backend.send_command("add_variables", variables=variables)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -165,10 +205,15 @@ async def add_items(items: list[str], recursive: bool = False) -> str:
         items: List of signal or scope paths to add.
         recursive: If true and a path is a scope, add all signals in that scope recursively.
     """
-    backend = _require_backend()
-    _check_cap(backend, "add_items")
-    resp = await backend.send_command("add_items", items=items, recursive=recursive)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "add_items")
+        resp = await backend.send_command(
+            "add_items", items=items, recursive=recursive
+        )
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -178,19 +223,25 @@ async def remove_items(ids: list[int | str]) -> str:
     Args:
         ids: List of item IDs (integers for Surfer/VaporView, strings like "T1" for GTKWave).
     """
-    backend = _require_backend()
-    _check_cap(backend, "remove_items")
-    resp = await backend.send_command("remove_items", ids=ids)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "remove_items")
+        resp = await backend.send_command("remove_items", ids=ids)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
 async def get_item_list() -> str:
     """Get the list of item IDs currently displayed in the viewer."""
-    backend = _require_backend()
-    _check_cap(backend, "get_item_list")
-    resp = await backend.send_command("get_item_list")
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "get_item_list")
+        resp = await backend.send_command("get_item_list")
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -200,10 +251,13 @@ async def get_item_info(ids: list[int | str]) -> str:
     Args:
         ids: List of item IDs to query.
     """
-    backend = _require_backend()
-    _check_cap(backend, "get_item_info")
-    resp = await backend.send_command("get_item_info", ids=ids)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "get_item_info")
+        resp = await backend.send_command("get_item_info", ids=ids)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -213,10 +267,13 @@ async def set_viewport_to(timestamp: int) -> str:
     Args:
         timestamp: Simulation time to center on (in simulation time units, not seconds).
     """
-    backend = _require_backend()
-    _check_cap(backend, "set_viewport_to")
-    resp = await backend.send_command("set_viewport_to", timestamp=timestamp)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "set_viewport_to")
+        resp = await backend.send_command("set_viewport_to", timestamp=timestamp)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -227,19 +284,27 @@ async def set_viewport_range(start: int, end: int) -> str:
         start: Start timestamp (simulation time units).
         end: End timestamp (simulation time units).
     """
-    backend = _require_backend()
-    _check_cap(backend, "set_viewport_range")
-    resp = await backend.send_command("set_viewport_range", start=start, end=end)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "set_viewport_range")
+        resp = await backend.send_command(
+            "set_viewport_range", start=start, end=end
+        )
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
 async def zoom_to_fit() -> str:
     """Zoom the viewport to fit the entire waveform."""
-    backend = _require_backend()
-    _check_cap(backend, "zoom_to_fit")
-    resp = await backend.send_command("zoom_to_fit", viewport_idx=0)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "zoom_to_fit")
+        resp = await backend.send_command("zoom_to_fit", viewport_idx=0)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -249,10 +314,13 @@ async def focus_item(id: int | str) -> str:
     Args:
         id: Item ID to focus on.
     """
-    backend = _require_backend()
-    _check_cap(backend, "focus_item")
-    resp = await backend.send_command("focus_item", id=id)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "focus_item")
+        resp = await backend.send_command("focus_item", id=id)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -264,10 +332,13 @@ async def set_item_color(id: int | str, color: str) -> str:
         color: Color name (e.g. "red", "blue"), hex value (e.g. "#ff0000"),
                or numeric index 0-9 (GTKWave only).
     """
-    backend = _require_backend()
-    _check_cap(backend, "set_item_color")
-    resp = await backend.send_command("set_item_color", id=id, color=color)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "set_item_color")
+        resp = await backend.send_command("set_item_color", id=id, color=color)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 # ─── Conditional WCP commands ────────────────────────────────────
@@ -279,10 +350,13 @@ async def clear() -> str:
 
     Not supported by VaporView.
     """
-    backend = _require_backend()
-    _check_cap(backend, "clear")
-    resp = await backend.send_command("clear")
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "clear")
+        resp = await backend.send_command("clear")
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -296,15 +370,18 @@ async def add_markers(markers: list[dict]) -> str:
 
     Not supported by VaporView.
     """
-    backend = _require_backend()
-    _check_cap(backend, "add_markers")
-    sanitized = []
-    for m in markers:
-        entry = dict(m)
-        entry.setdefault("move_focus", False)
-        sanitized.append(entry)
-    resp = await backend.send_command("add_markers", markers=sanitized)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "add_markers")
+        sanitized = []
+        for m in markers:
+            entry = dict(m)
+            entry.setdefault("move_focus", False)
+            sanitized.append(entry)
+        resp = await backend.send_command("add_markers", markers=sanitized)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -317,10 +394,15 @@ async def add_scope(scope: str, recursive: bool = False) -> str:
 
     Not supported by VaporView or GTKWave.
     """
-    backend = _require_backend()
-    _check_cap(backend, "add_scope")
-    resp = await backend.send_command("add_scope", scope=scope, recursive=recursive)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "add_scope")
+        resp = await backend.send_command(
+            "add_scope", scope=scope, recursive=recursive
+        )
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -335,10 +417,13 @@ async def set_cursor(timestamp: int) -> str:
 
     Not supported by VaporView or GTKWave.
     """
-    backend = _require_backend()
-    _check_cap(backend, "set_cursor")
-    resp = await backend.send_command("set_cursor", timestamp=timestamp)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "set_cursor")
+        resp = await backend.send_command("set_cursor", timestamp=timestamp)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
@@ -347,28 +432,43 @@ async def shutdown_viewer() -> str:
 
     Not supported by GTKWave.
     """
-    backend = _require_backend()
-    _check_cap(backend, "shutdown")
-    await backend.send_command("shutdown")
-    await backend.disconnect()
-    return "Viewer shut down"
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "shutdown")
+        await backend.send_command("shutdown")
+        await backend.disconnect()
+        return "Viewer shut down"
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
-async def get_viewer_state() -> str:
+async def get_viewer_state(uri: str | None = None) -> str:
     """Get a snapshot of the viewer state (markers, zoom, signals, etc.).
 
-    VaporView only. Returns marker times, zoom ratio, scroll position,
-    and displayed signals.
+    Returns marker times, zoom ratio, scroll position, and displayed signals.
+
+    Args:
+        uri: Optional document URI (VaporView multi-document support).
+
+    VaporView only.
     """
-    backend = _require_backend()
-    _check_cap(backend, "get_viewer_state")
-    resp = await backend.send_command("get_viewer_state")
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "get_viewer_state")
+        kwargs: dict = {}
+        if uri is not None:
+            kwargs["uri"] = uri
+        resp = await backend.send_command("get_viewer_state", **kwargs)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
-async def get_values_at_time(instance_paths: list[str], time: int, uri: str | None = None) -> str:
+async def get_values_at_time(
+    instance_paths: list[str], time: int, uri: str | None = None
+) -> str:
     """Read signal values at a specific simulation time.
 
     Args:
@@ -378,17 +478,22 @@ async def get_values_at_time(instance_paths: list[str], time: int, uri: str | No
 
     VaporView only.
     """
-    backend = _require_backend()
-    _check_cap(backend, "get_values_at_time")
-    kwargs = {"instance_paths": instance_paths, "time": time}
-    if uri is not None:
-        kwargs["uri"] = uri
-    resp = await backend.send_command("get_values_at_time", **kwargs)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "get_values_at_time")
+        kwargs: dict = {"instance_paths": instance_paths, "time": time}
+        if uri is not None:
+            kwargs["uri"] = uri
+        resp = await backend.send_command("get_values_at_time", **kwargs)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
-async def set_marker(time: int, marker_type: int = 0, uri: str | None = None) -> str:
+async def set_marker(
+    time: int, marker_type: int = 0, uri: str | None = None
+) -> str:
     """Set a time marker in the viewer.
 
     Args:
@@ -398,17 +503,22 @@ async def set_marker(time: int, marker_type: int = 0, uri: str | None = None) ->
 
     VaporView only.
     """
-    backend = _require_backend()
-    _check_cap(backend, "set_marker")
-    kwargs = {"time": time, "type": marker_type}
-    if uri is not None:
-        kwargs["uri"] = uri
-    resp = await backend.send_command("set_marker", **kwargs)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "set_marker")
+        kwargs: dict = {"time": time, "type": marker_type}
+        if uri is not None:
+            kwargs["uri"] = uri
+        resp = await backend.send_command("set_marker", **kwargs)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
-async def get_marker(marker_type: int = 0, uri: str | None = None) -> str:
+async def get_marker(
+    marker_type: int = 0, uri: str | None = None
+) -> str:
     """Read the current marker position.
 
     Args:
@@ -417,17 +527,22 @@ async def get_marker(marker_type: int = 0, uri: str | None = None) -> str:
 
     VaporView only.
     """
-    backend = _require_backend()
-    _check_cap(backend, "get_marker")
-    kwargs = {"type": marker_type}
-    if uri is not None:
-        kwargs["uri"] = uri
-    resp = await backend.send_command("get_marker", **kwargs)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "get_marker")
+        kwargs: dict = {"type": marker_type}
+        if uri is not None:
+            kwargs["uri"] = uri
+        resp = await backend.send_command("get_marker", **kwargs)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 @mcp.tool()
-async def set_value_format(id: int | str, format: str, uri: str | None = None) -> str:
+async def set_value_format(
+    id: int | str, format: str, uri: str | None = None
+) -> str:
     """Set the display format for a signal's values.
 
     Args:
@@ -438,13 +553,16 @@ async def set_value_format(id: int | str, format: str, uri: str | None = None) -
 
     Not supported by GTKWave.
     """
-    backend = _require_backend()
-    _check_cap(backend, "set_value_format")
-    kwargs = {"id": id, "format": format}
-    if uri is not None:
-        kwargs["uri"] = uri
-    resp = await backend.send_command("set_value_format", **kwargs)
-    return _fmt(resp)
+    try:
+        backend = _require_backend()
+        _check_cap(backend, "set_value_format")
+        kwargs: dict = {"id": id, "format": format}
+        if uri is not None:
+            kwargs["uri"] = uri
+        resp = await backend.send_command("set_value_format", **kwargs)
+        return _fmt(resp)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 # ─── Escape hatch ────────────────────────────────────────────────
@@ -461,10 +579,13 @@ async def send_wcp_command(method: str, params: dict | None = None) -> str:
         method: WCP command name (e.g. "get_capabilities").
         params: Optional parameters as a dict.
     """
-    backend = _require_backend()
-    kwargs = params or {}
-    resp = await backend.send_command(method, **kwargs)
-    return json.dumps(resp, indent=2)
+    try:
+        backend = _require_backend()
+        kwargs = params or {}
+        resp = await backend.send_command(method, **kwargs)
+        return json.dumps(resp, indent=2)
+    except WcpError as e:
+        return _handle_error(e)
 
 
 # ─── Main ────────────────────────────────────────────────────────
