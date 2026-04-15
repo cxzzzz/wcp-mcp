@@ -58,6 +58,14 @@ class WcpBackend:
     def _serialize_command(self, cmd: str, **kwargs: object) -> dict:
         raise NotImplementedError
 
+    def _map_command_params(self, cmd: str, kwargs: dict) -> dict:
+        """Map canonical parameter names to viewer-specific names.
+
+        Override in subclasses to handle parameter name differences
+        (e.g., VaporView uses 'uri' instead of 'source' for load).
+        """
+        return kwargs
+
     def _parse_capabilities(self, greeting: dict) -> None:
         raise NotImplementedError
 
@@ -156,7 +164,8 @@ class WcpBackend:
             self._drain_queue(self._response_queue)
 
             resolved_cmd = self._resolve_command(cmd)
-            msg = self._serialize_command(resolved_cmd, **kwargs)
+            mapped_kwargs = self._map_command_params(resolved_cmd, dict(kwargs))
+            msg = self._serialize_command(resolved_cmd, **mapped_kwargs)
             logger.info("WCP send: %s", msg)
             self._send_frame(msg)
             await self._writer.drain()
@@ -303,6 +312,12 @@ class VaporViewBackend(WcpBackend):
 
     def _frame_separator(self) -> bytes:
         return b"\n"
+
+    def _map_command_params(self, cmd: str, kwargs: dict) -> dict:
+        # VaporView uses 'uri' instead of 'source' for load/open_document
+        if cmd in ("load", "open_document") and "source" in kwargs:
+            kwargs["uri"] = kwargs.pop("source")
+        return kwargs
 
     def _serialize_command(self, cmd: str, **kwargs: object) -> dict:
         self._msg_id += 1
