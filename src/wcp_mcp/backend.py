@@ -414,16 +414,22 @@ class VaporViewBackend(WcpBackend):
         """Override for VaporView-specific command handling.
 
         - add_items: populate empty IDs via get_viewer_state before/after diff.
-        - clear: VaporView's WCP clear doesn't work; use reconnect + reload instead.
+        - clear: VaporView's WCP clear doesn't work; shutdown + reload instead.
         """
-        # clear workaround: VaporView's WCP clear doesn't work, use remove_items instead
+        # clear workaround: VaporView's WCP clear doesn't work.
+        # shutdown closes the document tab (clears all display state),
+        # then reload the waveform on a fresh document.
         if cmd == "clear":
-            state = await super().send_command("get_viewer_state")
-            data = state.get("result", state)
-            sigs = data.get("displayed_signals", [])
-            if sigs:
-                ids = list(set(s["id"] for s in sigs))
-                await super().send_command("remove_items", ids=ids)
+            if not self._host or not self._port:
+                raise WcpError("No connection info stored — cannot clear")
+            path = await self._get_loaded_uri()
+            await super().send_command("shutdown")
+            await self.disconnect()
+            await self.connect(self._host, self._port)
+            if path:
+                await super().send_command(
+                    "load", wait_event="waveforms_loaded", source=path
+                )
             return {"result": {"type": "response", "command": "ack"}}
 
         # add_items: fill empty IDs via before/after diff
@@ -456,6 +462,18 @@ class VaporViewBackend(WcpBackend):
                 result["ids"] = new_ids
 
         return resp
+
+    async def _get_loaded_uri(self) -> str:
+        """Get the path of the currently loaded waveform from viewer state."""
+        if not self.has_capability("get_viewer_state"):
+            return ""
+        resp = await super().send_command("get_viewer_state")
+        data = resp.get("result", resp)
+        uri = data.get("uri", "")
+        # Convert file:// URI to local path for the load command
+        if uri.startswith("file:///"):
+            return uri[7:]
+        return uri
 
 
 class GtkwaveBackend(WcpBackend):
