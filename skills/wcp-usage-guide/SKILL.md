@@ -29,9 +29,7 @@ Always call `viewer_status()` after connecting to see which commands are availab
 ### VaporView only
 `get_viewer_state`, `get_values_at_time`, `set_marker`, `get_marker`, `set_value_format`
 
-Calling an unsupported command returns an error message — it does not crash the connection.
-
-## Signal Naming — The Biggest Gotcha
+### Signal Naming — The Biggest Gotcha
 
 Signal naming conventions differ across viewers, especially for array elements (memory arrays, indexed signals). There is **no universal format**.
 
@@ -40,11 +38,6 @@ Signal naming conventions differ across viewers, especially for array elements (
 | Surfer | `scope.[index]` (dot-bracket) | `storage_tagRams_0.[10]` |
 | VaporView | `scope.[index]` (dot-bracket, internally) | `storage_tagRams_0.[10]` |
 | GTKWave | `scope[index][bit_range]` (double bracket + bit range) | `storage_tagRams_0[10][21:0]` |
-
-Key differences:
-- **GTKWave requires the bit range suffix** (e.g., `[21:0]`). Writing just `storage_tagRams_0[10]` without the bit range will silently fail.
-- **Surfer requires the dot before the bracket**. Writing `storage_tagRams_0[10]` (without dot) fails; `storage_tagRams_0.[10]` works.
-- **VaporView's `add_items` expands array paths to the entire scope** — requesting `storage_tagRams_0.[10]` adds all 16 children, not just element 10. To add a single array element in VaporView, use `add_signal(instance_path="TOP...storage_tagRams_0.[10]")` via `send_wcp_command`.
 
 ### How to discover the correct naming format
 
@@ -60,10 +53,8 @@ Example: adding `TOP.NonBlockingICache` recursively on GTKWave shows names like 
 
 ### VaporView
 
-- **`clear` is NOT implemented** — calling it returns an error. Signals accumulate unless you manually clear in the VS Code UI.
-- **`add_items` always returns `ids=[]`** — signals are added but IDs aren't returned. Use `get_viewer_state` to verify what was actually added.
-- **Async state delay** — VaporView updates its webview state asynchronously. If `get_item_list` returns stale data after an add/remove, wait a moment and retry.
-- **Allows duplicate signal additions** — adding the same signal twice creates two entries. No deduplication.
+- **`add_items` with scope + recursive may not expand scopes** — VaporView sometimes does not expand scope paths into individual signals. If `add_items(["some_scope"], recursive=true)` doesn't add signals, fall back to using explicit signal names via `add_signals`.
+- **`add_items` allows duplicate signal additions** — adding the same signal twice creates two entries. No deduplication.
 - **`add_markers` is not implemented** — use `set_marker` instead.
 - **`get_viewer_state`** is the most reliable query on VaporView — returns marker times, zoom, scroll position, and displayed signal names with IDs.
 
