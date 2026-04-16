@@ -127,6 +127,11 @@ class WcpBackend:
         if self._writer:
             self._writer.close()
 
+    # --- Post-command hooks ---
+
+    async def _post_send(self, cmd: str, resp: dict) -> None:
+        """Hook called after receiving a response. Override for viewer-specific quirks."""
+
     # --- Command sending ---
 
     def _resolve_command(self, cmd: str) -> str:
@@ -181,6 +186,8 @@ class WcpBackend:
                 raise WcpError(self._extract_error_message(resp))
 
             logger.info("WCP resp for '%s': %s", cmd, resp)
+
+            await self._post_send(resolved_cmd, resp)
 
             if wait_event:
                 try:
@@ -278,8 +285,20 @@ class SurferBackend(WcpBackend):
                 msg[k] = v
         return msg
 
+    # Surfer's greeting declares incorrect command names that differ from
+    # the actual Rust serde enum names. Using the greeting names crashes
+    # the connection, so we normalize them here.
+    _GREETING_NAME_FIXES: ClassVar[dict[str, str]] = {
+        "cursor_set": "set_cursor",
+        "clear_item": "remove_items",
+        "set_viewport_range_to": "set_viewport_range",
+    }
+
     def _parse_capabilities(self, greeting: dict) -> None:
-        self._capabilities = set(greeting.get("commands", []))
+        raw = set(greeting.get("commands", []))
+        self._capabilities = {self._GREETING_NAME_FIXES.get(c, c) for c in raw}
+        # shutdown is supported but not listed in the greeting
+        self._capabilities.add("shutdown")
 
     async def _handshake(self) -> None:
         greeting = {
@@ -302,9 +321,20 @@ class VaporViewBackend(WcpBackend):
 
     Protocol: \\n-framed, JSON-RPC message format, client sends greeting first.
     Default port: 54322.
+
+    VaporView updates its webview state asynchronously, so query APIs
+    (get_item_list, get_viewer_state) return stale data for ~1s after
+    add_items/add_variables. We add a short delay after mutations to
+    mitigate this.
     """
 
     default_port: ClassVar[int] = 54322
+    # Commands that mutate viewer state and need a delay before queries
+    _MUTATION_COMMANDS: ClassVar[frozenset[str]] = frozenset({
+        "add_items", "add_variables", "add_signal", "remove_signal",
+        "remove_items", "set_marker",
+    })
+    _mutation_delay: ClassVar[float] = 0.5
 
     def __init__(self) -> None:
         super().__init__()
@@ -354,6 +384,12 @@ class VaporViewBackend(WcpBackend):
         self._viewer_name = resp.get("result", resp).get("name", "VaporView")
         self._parse_capabilities(resp)
 
+    async def _post_send(self, cmd: str, resp: dict) -> None:
+        # VaporView's webview state update is async — add a delay after
+        # mutation commands so subsequent queries see updated state.
+        if cmd in self._MUTATION_COMMANDS:
+            await asyncio.sleep(self._mutation_delay)
+
 
 class GtkwaveBackend(WcpBackend):
     """WCP backend for GTKWave.
@@ -393,6 +429,22 @@ class GtkwaveBackend(WcpBackend):
             "commands": ["waveforms_loaded"],
         }
         self._send_frame(client_greeting)
+
+    async def _post_send(self, cmd: str, resp: dict) -> None:
+        # GTKWave's load command sends an extra greeting before the ack.
+        # Consume it here so it doesn't shift subsequent responses.
+        if cmd == "load":
+            try:
+                extra = await asyncio.wait_for(
+                    self._response_queue.get(), timeout=5.0
+                )
+                if extra.get("type") == "greeting":
+                    logger.debug("Consumed extra greeting from GTKWave load")
+                else:
+                    # Not a greeting — put it back
+                    await self._response_queue.put(extra)
+            except asyncio.TimeoutError:
+                logger.debug("No extra greeting after GTKWave load")
 
 
 BACKENDS: dict[str, type[WcpBackend]] = {

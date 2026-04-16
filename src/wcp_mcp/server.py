@@ -185,13 +185,18 @@ async def reload_waveform() -> str:
 async def add_signals(variables: list[str]) -> str:
     """Add signals to the viewer by their hierarchical names.
 
+    Uses the add_items WCP command which is supported by all viewers.
+    Signal names must match the viewer's naming convention — for array
+    elements, use the format reported by get_item_info (e.g. "scope.[index]"
+    for Surfer/VaporView, "scope[index][bit_range]" for GTKWave).
+
     Args:
         variables: List of full hierarchical signal names (e.g. ["top.cpu.alu.result"]).
     """
     try:
         backend = _require_backend()
-        _check_cap(backend, "add_variables")
-        resp = await backend.send_command("add_variables", variables=variables)
+        _check_cap(backend, "add_items")
+        resp = await backend.send_command("add_items", items=variables)
         return _fmt(resp)
     except WcpError as e:
         return _handle_error(e)
