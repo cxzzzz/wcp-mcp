@@ -351,10 +351,7 @@ async def set_item_color(id: int | str, color: str) -> str:
 
 @mcp.tool()
 async def clear() -> str:
-    """Remove all displayed items from the viewer.
-
-    Not supported by VaporView.
-    """
+    """Remove all displayed items from the viewer."""
     try:
         backend = _require_backend()
         _check_cap(backend, "clear")

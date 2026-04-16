@@ -37,6 +37,8 @@ class WcpBackend:
         self._connection_lost = False
         self._capabilities: set[str] = set()
         self._viewer_name: str = ""
+        self._host: str = ""
+        self._port: int = 0
 
     @property
     def running(self) -> bool:
@@ -103,6 +105,8 @@ class WcpBackend:
 
         self._connection_lost = False
         self._started = False
+        self._host = host
+        self._port = port
         self._drain_queue(self._response_queue)
         self._drain_queue(self._event_queue)
 
@@ -389,6 +393,69 @@ class VaporViewBackend(WcpBackend):
         # mutation commands so subsequent queries see updated state.
         if cmd in self._MUTATION_COMMANDS:
             await asyncio.sleep(self._mutation_delay)
+
+        # VaporView returns values as double-encoded JSON strings
+        # (e.g. "[\"00000000\"]" instead of ["00000000"]). Parse them.
+        if cmd == "get_values_at_time":
+            result = resp.get("result", resp)
+            items = result if isinstance(result, list) else []
+            for item in items:
+                if isinstance(item, dict) and "value" in item:
+                    val = item["value"]
+                    if isinstance(val, str):
+                        try:
+                            item["value"] = json.loads(val)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+
+    async def send_command(
+        self, cmd: str, *, wait_event: str | None = None, **kwargs: object
+    ) -> dict:
+        """Override for VaporView-specific command handling.
+
+        - add_items: populate empty IDs via get_viewer_state before/after diff.
+        - clear: VaporView's WCP clear doesn't work; use reconnect + reload instead.
+        """
+        # clear workaround: VaporView's WCP clear doesn't work, use remove_items instead
+        if cmd == "clear":
+            state = await super().send_command("get_viewer_state")
+            data = state.get("result", state)
+            sigs = data.get("displayed_signals", [])
+            if sigs:
+                ids = list(set(s["id"] for s in sigs))
+                await super().send_command("remove_items", ids=ids)
+            return {"result": {"type": "response", "command": "ack"}}
+
+        # add_items: fill empty IDs via before/after diff
+        if cmd != "add_items" or not self.has_capability("get_viewer_state"):
+            return await super().send_command(cmd, wait_event=wait_event, **kwargs)
+
+        # Snapshot before
+        before_resp = await super().send_command("get_viewer_state")
+        before_data = before_resp.get("result", before_resp)
+        before_names = {
+            s["name"]: s["id"]
+            for s in before_data.get("displayed_signals", [])
+        }
+
+        # Send add_items (includes _post_send mutation delay)
+        resp = await super().send_command(cmd, wait_event=wait_event, **kwargs)
+
+        # Snapshot after
+        after_resp = await super().send_command("get_viewer_state")
+        after_data = after_resp.get("result", after_resp)
+        after_signals = after_data.get("displayed_signals", [])
+
+        # Diff: new signals = in after but not in before
+        new_ids = sorted(
+            s["id"] for s in after_signals if s["name"] not in before_names
+        )
+        if new_ids:
+            result = resp.get("result", resp)
+            if isinstance(result, dict):
+                result["ids"] = new_ids
+
+        return resp
 
 
 class GtkwaveBackend(WcpBackend):
