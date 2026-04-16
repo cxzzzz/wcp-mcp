@@ -286,6 +286,12 @@ class SurferBackend(WcpBackend):
         msg: dict = {"type": "command", "command": cmd}
         for k, v in kwargs.items():
             if v is not None:
+                # Surfer's Rust serde expects numeric IDs (DisplayedItemRef = usize).
+                # String IDs crash the connection on deserialization.
+                if k in ("id", "viewport_idx") and isinstance(v, str):
+                    v = int(v)
+                elif k == "ids" and isinstance(v, list):
+                    v = [int(x) if isinstance(x, str) else x for x in v]
                 msg[k] = v
         return msg
 
@@ -492,6 +498,12 @@ class GtkwaveBackend(WcpBackend):
         msg: dict = {"type": "command", "command": cmd}
         for k, v in kwargs.items():
             if v is not None:
+                # GTKWave uses string IDs like "T1", "M1". Convert int IDs to str.
+                # viewport_idx must remain numeric — GTKWave rejects string values.
+                if k == "id" and isinstance(v, int):
+                    v = str(v)
+                elif k == "ids" and isinstance(v, list):
+                    v = [str(x) if isinstance(x, int) else x for x in v]
                 msg[k] = v
         return msg
 

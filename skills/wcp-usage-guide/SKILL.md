@@ -62,6 +62,9 @@ Example: adding `TOP.NonBlockingICache` recursively on GTKWave shows names like 
 
 - **Malformed commands can crash the connection** — sending unknown command names or wrong parameter types via `send_wcp_command` may cause an unrecoverable disconnect. You must reconnect after a crash. Stick to the provided MCP tools when possible; only use `send_wcp_command` for well-known commands.
 - **`add_scope`** is Surfer-specific and very useful — adds all signals within a scope. Use `recursive=true` to include sub-scopes.
+- **`get_item_info` names are display names, not signal paths** — two differences from the actual path:
+  1. Bus signals have a space before the bit range: `data_in [7:0]` instead of `data_in[7:0]`. When adding signals via `add_signals`, do NOT include the bit range — use `fifo_tb.data_in`, not `fifo_tb.data_in[7:0]` or `fifo_tb.data_in [7:0]`.
+  2. Sub-scope names may be truncated with a leading `…` (ellipsis): `…s_fifo.clk` instead of `fifo_tb.sync_fifo.clk`. These truncated names cannot be used with `add_signals`. Use `add_scope` with the full scope path instead.
 
 ### GTKWave
 
