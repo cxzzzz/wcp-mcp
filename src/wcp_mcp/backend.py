@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import Counter
 from typing import ClassVar
 
 logger = logging.getLogger(__name__)
@@ -467,7 +468,7 @@ class VaporViewBackend(WcpBackend):
         if self.has_capability("get_item_list"):
             before_resp = await super().send_command("get_item_list")
             before_data = before_resp.get("result", before_resp)
-            before_ids = set(before_data.get("ids", []))
+            before_counts = Counter(before_data.get("ids", []))
 
             resp = await super().send_command(cmd, wait_event=wait_event, **kwargs)
 
@@ -475,7 +476,12 @@ class VaporViewBackend(WcpBackend):
             after_data = after_resp.get("result", after_resp)
             after_ids = after_data.get("ids", [])
 
-            new_ids = sorted(id for id in after_ids if id not in before_ids)
+            # Counter diff: accounts for duplicate IDs that set() would miss.
+            after_counts = Counter(after_ids)
+            new_ids = sorted(
+                id for id in set(after_ids)
+                for _ in range(after_counts[id] - before_counts.get(id, 0))
+            )
             if new_ids:
                 result = resp.get("result", resp)
                 if isinstance(result, dict):
@@ -537,12 +543,6 @@ class GtkwaveBackend(WcpBackend):
         msg: dict = {"type": "command", "command": cmd}
         for k, v in kwargs.items():
             if v is not None:
-                # GTKWave uses string IDs like "T1", "M1". Convert int IDs to str.
-                # viewport_idx must remain numeric — GTKWave rejects string values.
-                if k == "id" and isinstance(v, int):
-                    v = str(v)
-                elif k == "ids" and isinstance(v, list):
-                    v = [str(x) if isinstance(x, int) else x for x in v]
                 msg[k] = v
         return msg
 

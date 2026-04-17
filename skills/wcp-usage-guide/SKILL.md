@@ -40,9 +40,13 @@ Both add signals to the viewer. The difference:
 
 In practice, `add_items` is the more flexible tool. Both return `[{id, name, type}]` for each added signal.
 
+**Silent failure:** If a signal name doesn't exist in the waveform, it is silently skipped — no error is returned. The returned list will only contain entries for signals that were successfully added. Compare the return list length against your input list length to detect missing signals.
+
 ### Markers appear in item queries
 
-Markers added via `add_markers` or `set_marker` show up in `get_item_list` and `get_item_info` results alongside signals. If you need to distinguish markers from signals, check the `type` field in `get_item_info` output.
+Markers added via `add_markers` or `set_marker` show up in `get_item_list` and `get_item_info` results alongside signals on **Surfer and GTKWave**. If you need to distinguish markers from signals, check the `type` field in `get_item_info` output.
+
+**VaporView does not include markers in item queries.** Use `get_marker()` or `get_viewer_state()` to read marker positions on VaporView.
 
 ### Signal Naming — The Biggest Gotcha
 
@@ -90,11 +94,12 @@ Example: adding `TOP.NonBlockingICache` recursively on GTKWave shows names like 
 
 ### GTKWave
 
-- **String IDs** — item IDs are strings like `"T1"`, `"T10"` for signals and `"M1"` for markers, not integers. The MCP tools accept both `int | str` for ID parameters.
+- **String IDs required** — item IDs are strings like `"T1"`, `"T10"` for signals and `"M1"` for markers. **Integer IDs are rejected with an error** — do not pass integers. Always use the string IDs returned by `add_items`, `add_signals`, or `get_item_list`.
 - **No `add_scope`** — use `add_items` with a scope path and `recursive=true` instead.
 - **No `set_cursor`** or **`shutdown`** — these features are not available in GTKWave's WCP implementation.
 - **Invalid IDs can crash the connection** — querying `get_item_info` with a non-existent ID causes GTKWave to close the connection. Always use IDs from `get_item_list` or `add_items` responses.
 - **`name` field returns bare leaf names** — `get_item_info` and `add_items` responses show only the leaf signal name without hierarchy (e.g., `clk` instead of `TOP.cpu.clk`). To identify which scope a signal belongs to, you need to track it yourself from the `add_items` call or use `add_signals` with full paths.
+- **Duplicate signals are allowed** — adding the same signal multiple times creates separate entries with different IDs.
 
 ## Connection Recovery
 

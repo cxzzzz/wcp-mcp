@@ -8,7 +8,7 @@ import os
 
 from mcp.server.fastmcp import FastMCP
 
-from wcp_mcp.backend import BACKENDS, WcpBackend, WcpError
+from wcp_mcp.backend import BACKENDS, GtkwaveBackend, WcpBackend, WcpError
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,29 @@ def _check_cap(backend: WcpBackend, cmd: str) -> None:
             f"Command '{cmd}' is not supported by {backend.viewer_name}. "
             f"Supported: {sorted(backend.capabilities)}"
         )
+
+
+def _validate_gtkwave_ids(backend: WcpBackend, **id_fields: object) -> None:
+    """Reject bare integer or numeric-string IDs for GTKWave.
+
+    GTKWave uses string IDs like 'T1'/'M1'. A bare integer or a string
+    that is purely numeric (e.g. '46') is never valid.
+    """
+    if not isinstance(backend, GtkwaveBackend):
+        return
+    for name, val in id_fields.items():
+        if isinstance(val, int) or (isinstance(val, str) and val.isdigit()):
+            raise WcpError(
+                f"GTKWave requires string IDs like 'T1'/'M1', not bare numbers. "
+                f"Got {name}={val!r}"
+            )
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, int) or (isinstance(item, str) and item.isdigit()):
+                    raise WcpError(
+                        f"GTKWave requires string IDs like 'T1'/'M1', not bare numbers. "
+                        f"Got {name} containing {item!r}"
+                    )
 
 
 _PROTOCOL_KEYS = frozenset({"type", "command", "id", "uri"})
@@ -270,6 +293,7 @@ async def remove_items(ids: list[int | str]) -> str:
     try:
         backend = _require_backend()
         _check_cap(backend, "remove_items")
+        _validate_gtkwave_ids(backend, ids=ids)
         resp = await backend.send_command("remove_items", ids=ids)
         return _fmt(resp)
     except WcpError as e:
@@ -310,6 +334,8 @@ async def get_item_info(ids: list[int | str] | None = None) -> str:
             list_resp = await backend.send_command("get_item_list")
             list_data = _unwrap(list_resp)
             ids = list_data.get("ids", [])
+        else:
+            _validate_gtkwave_ids(backend, ids=ids)
             if not ids:
                 return "[]"
         resp = await backend.send_command("get_item_info", ids=ids)
@@ -379,6 +405,7 @@ async def focus_item(id: int | str) -> str:
     try:
         backend = _require_backend()
         _check_cap(backend, "focus_item")
+        _validate_gtkwave_ids(backend, id=id)
         resp = await backend.send_command("focus_item", id=id)
         return _fmt(resp)
     except WcpError as e:
@@ -397,6 +424,7 @@ async def set_item_color(id: int | str, color: str) -> str:
     try:
         backend = _require_backend()
         _check_cap(backend, "set_item_color")
+        _validate_gtkwave_ids(backend, id=id)
         resp = await backend.send_command("set_item_color", id=id, color=color)
         return _fmt(resp)
     except WcpError as e:
@@ -620,6 +648,7 @@ async def set_value_format(
     try:
         backend = _require_backend()
         _check_cap(backend, "set_value_format")
+        _validate_gtkwave_ids(backend, id=id)
         kwargs: dict = {"id": id, "format": format}
         if uri is not None:
             kwargs["uri"] = uri
