@@ -361,7 +361,18 @@ class VaporViewBackend(WcpBackend):
 
     def _serialize_command(self, cmd: str, **kwargs: object) -> dict:
         self._msg_id += 1
-        params = {k: v for k, v in kwargs.items() if v is not None}
+        params = {}
+        for k, v in kwargs.items():
+            if v is None:
+                continue
+            # VaporView's WCP server requires numeric IDs. Convert string IDs
+            # to int — the MCP framework may pass them as strings when the
+            # tool parameter type is int | str.
+            if k in ("id", "viewport_idx", "time", "type") and isinstance(v, str):
+                v = int(v)
+            elif k == "ids" and isinstance(v, list):
+                v = [int(x) if isinstance(x, str) else x for x in v]
+            params[k] = v
         return {"method": cmd, "params": params, "id": self._msg_id}
 
     def _is_event(self, msg: dict) -> bool:
@@ -425,11 +436,20 @@ class VaporViewBackend(WcpBackend):
         # clear workaround: VaporView's WCP clear doesn't work.
         # shutdown closes the document tab (clears all display state),
         # then reload the waveform on a fresh document.
+        # VaporView may not respond to shutdown, so send it as a fire-and-forget
+        # frame rather than waiting for a response.
         if cmd == "clear":
             if not self._host or not self._port:
                 raise WcpError("No connection info stored — cannot clear")
             path = await self._get_loaded_uri()
-            await super().send_command("shutdown")
+            # Fire-and-forget shutdown — don't wait for response
+            msg = self._serialize_command("shutdown")
+            self._send_frame(msg)
+            try:
+                if self._writer:
+                    await self._writer.drain()
+            except Exception:
+                pass
             await self.disconnect()
             await self.connect(self._host, self._port)
             if path:
@@ -438,34 +458,53 @@ class VaporViewBackend(WcpBackend):
                 )
             return {"result": {"type": "response", "command": "ack"}}
 
-        # add_items: fill empty IDs via before/after diff
-        if cmd != "add_items" or not self.has_capability("get_viewer_state"):
+        # add_items: fill empty IDs via before/after diff using get_item_list.
+        # get_item_list is more reliable than get_viewer_state because it
+        # returns a flat ID list without name-based deduplication issues.
+        if cmd != "add_items":
             return await super().send_command(cmd, wait_event=wait_event, **kwargs)
 
-        # Snapshot before
-        before_resp = await super().send_command("get_viewer_state")
-        before_data = before_resp.get("result", before_resp)
-        before_names = {
-            s["name"]: s["id"]
-            for s in before_data.get("displayed_signals", [])
-        }
+        if self.has_capability("get_item_list"):
+            before_resp = await super().send_command("get_item_list")
+            before_data = before_resp.get("result", before_resp)
+            before_ids = set(before_data.get("ids", []))
 
-        # Send add_items (includes _post_send mutation delay)
-        resp = await super().send_command(cmd, wait_event=wait_event, **kwargs)
+            resp = await super().send_command(cmd, wait_event=wait_event, **kwargs)
 
-        # Snapshot after
-        after_resp = await super().send_command("get_viewer_state")
-        after_data = after_resp.get("result", after_resp)
-        after_signals = after_data.get("displayed_signals", [])
+            after_resp = await super().send_command("get_item_list")
+            after_data = after_resp.get("result", after_resp)
+            after_ids = after_data.get("ids", [])
 
-        # Diff: new signals = in after but not in before
-        new_ids = sorted(
-            s["id"] for s in after_signals if s["name"] not in before_names
-        )
-        if new_ids:
-            result = resp.get("result", resp)
-            if isinstance(result, dict):
-                result["ids"] = new_ids
+            new_ids = sorted(id for id in after_ids if id not in before_ids)
+            if new_ids:
+                result = resp.get("result", resp)
+                if isinstance(result, dict):
+                    result["ids"] = new_ids
+        elif self.has_capability("get_viewer_state"):
+            # Fallback to get_viewer_state diff
+            before_resp = await super().send_command("get_viewer_state")
+            before_data = before_resp.get("result", before_resp)
+            before_set = {
+                (s["name"], s["id"])
+                for s in before_data.get("displayed_signals", [])
+            }
+
+            resp = await super().send_command(cmd, wait_event=wait_event, **kwargs)
+
+            after_resp = await super().send_command("get_viewer_state")
+            after_data = after_resp.get("result", after_resp)
+            after_signals = after_data.get("displayed_signals", [])
+
+            new_ids = sorted(
+                s["id"] for s in after_signals
+                if (s["name"], s["id"]) not in before_set
+            )
+            if new_ids:
+                result = resp.get("result", resp)
+                if isinstance(result, dict):
+                    result["ids"] = new_ids
+        else:
+            resp = await super().send_command(cmd, wait_event=wait_event, **kwargs)
 
         return resp
 

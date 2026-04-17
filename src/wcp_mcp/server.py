@@ -39,9 +39,26 @@ def _check_cap(backend: WcpBackend, cmd: str) -> None:
         )
 
 
+_PROTOCOL_KEYS = frozenset({"type", "command", "id", "uri"})
+
+
+def _unwrap(resp: dict) -> dict:
+    """Unwrap JSON-RPC result wrapper if present.
+
+    VaporView returns {"result": {...}, "id": N} (JSON-RPC format).
+    Surfer/GTKWave return {"type": "response", "command": "...", ...}.
+    This extracts the inner "result" dict for VaporView-style responses.
+    """
+    inner = resp.get("result")
+    if isinstance(inner, dict):
+        return inner
+    return resp
+
+
 def _fmt(resp: dict) -> str:
     """Format a WCP response for the user."""
-    out = {k: v for k, v in resp.items() if k not in ("type", "command", "id")}
+    resp = _unwrap(resp)
+    out = {k: v for k, v in resp.items() if k not in _PROTOCOL_KEYS}
     if not out:
         return "OK"
     if len(out) == 1:
@@ -55,6 +72,27 @@ def _fmt(resp: dict) -> str:
 def _handle_error(e: WcpError) -> str:
     """Convert WcpError to a user-facing error string."""
     return f"Error: {e}"
+
+
+async def _enrich_ids(backend: WcpBackend, ids: list) -> str:
+    """Fetch item info for a list of IDs and return [{id, name, type}, ...]."""
+    if not ids:
+        return "[]"
+    try:
+        info_resp = await backend.send_command("get_item_info", ids=ids)
+        data = _unwrap(info_resp)
+        # Different viewers use different keys: Surfer uses "results",
+        # others may use "items" or return the list directly.
+        items = data.get("results", data.get("items", data))
+        if isinstance(items, list):
+            return json.dumps(
+                [{"id": it.get("id"), "name": it.get("name"), "type": it.get("type")}
+                 for it in items if isinstance(it, dict)],
+                indent=2,
+            )
+    except WcpError:
+        pass
+    return json.dumps(ids, indent=2)
 
 
 # ─── Connection management ───────────────────────────────────────
@@ -185,10 +223,7 @@ async def reload_waveform() -> str:
 async def add_signals(variables: list[str]) -> str:
     """Add signals to the viewer by their hierarchical names.
 
-    Uses the add_items WCP command which is supported by all viewers.
-    Signal names must match the viewer's naming convention — for array
-    elements, use the format reported by get_item_info (e.g. "scope.[index]"
-    for Surfer/VaporView, "scope[index][bit_range]" for GTKWave).
+    Returns a list of {id, name, type} for each added signal.
 
     Args:
         variables: List of full hierarchical signal names (e.g. ["top.cpu.alu.result"]).
@@ -197,7 +232,8 @@ async def add_signals(variables: list[str]) -> str:
         backend = _require_backend()
         _check_cap(backend, "add_items")
         resp = await backend.send_command("add_items", items=variables)
-        return _fmt(resp)
+        ids = _unwrap(resp).get("ids", [])
+        return await _enrich_ids(backend, ids)
     except WcpError as e:
         return _handle_error(e)
 
@@ -205,6 +241,8 @@ async def add_signals(variables: list[str]) -> str:
 @mcp.tool()
 async def add_items(items: list[str], recursive: bool = False) -> str:
     """Add items (signal paths or scope paths) to the viewer.
+
+    Returns a list of {id, name, type} for each added signal.
 
     Args:
         items: List of signal or scope paths to add.
@@ -216,7 +254,8 @@ async def add_items(items: list[str], recursive: bool = False) -> str:
         resp = await backend.send_command(
             "add_items", items=items, recursive=recursive
         )
-        return _fmt(resp)
+        ids = _unwrap(resp).get("ids", [])
+        return await _enrich_ids(backend, ids)
     except WcpError as e:
         return _handle_error(e)
 
@@ -244,22 +283,40 @@ async def get_item_list() -> str:
         backend = _require_backend()
         _check_cap(backend, "get_item_list")
         resp = await backend.send_command("get_item_list")
+        data = _unwrap(resp)
+        ids = data.get("ids", data)
+        if isinstance(ids, list):
+            return json.dumps(ids, indent=2)
         return _fmt(resp)
     except WcpError as e:
         return _handle_error(e)
 
 
 @mcp.tool()
-async def get_item_info(ids: list[int | str]) -> str:
+async def get_item_info(ids: list[int | str] | None = None) -> str:
     """Get detailed information about displayed items by their IDs.
 
+    If ids is not provided, returns info for all currently displayed items.
+
     Args:
-        ids: List of item IDs to query.
+        ids: List of item IDs to query, or None to query all items.
     """
     try:
         backend = _require_backend()
         _check_cap(backend, "get_item_info")
+        if ids is None:
+            if not backend.has_capability("get_item_list"):
+                raise WcpError("Cannot query all items without get_item_list capability")
+            list_resp = await backend.send_command("get_item_list")
+            list_data = _unwrap(list_resp)
+            ids = list_data.get("ids", [])
+            if not ids:
+                return "[]"
         resp = await backend.send_command("get_item_info", ids=ids)
+        data = _unwrap(resp)
+        items = data.get("results", data.get("items", data))
+        if isinstance(items, list):
+            return json.dumps(items, indent=2)
         return _fmt(resp)
     except WcpError as e:
         return _handle_error(e)
@@ -381,7 +438,9 @@ async def add_markers(markers: list[dict]) -> str:
             entry.setdefault("move_focus", False)
             sanitized.append(entry)
         resp = await backend.send_command("add_markers", markers=sanitized)
-        return _fmt(resp)
+        data = _unwrap(resp)
+        ids = data.get("ids", [])
+        return await _enrich_ids(backend, ids)
     except WcpError as e:
         return _handle_error(e)
 
@@ -389,6 +448,8 @@ async def add_markers(markers: list[dict]) -> str:
 @mcp.tool()
 async def add_scope(scope: str, recursive: bool = False) -> str:
     """Add all signals within a design scope to the viewer.
+
+    Returns a list of {id, name, type} for each added signal.
 
     Args:
         scope: Hierarchical scope name (e.g. "top.cpu.alu").
@@ -402,7 +463,8 @@ async def add_scope(scope: str, recursive: bool = False) -> str:
         resp = await backend.send_command(
             "add_scope", scope=scope, recursive=recursive
         )
-        return _fmt(resp)
+        ids = _unwrap(resp).get("ids", [])
+        return await _enrich_ids(backend, ids)
     except WcpError as e:
         return _handle_error(e)
 

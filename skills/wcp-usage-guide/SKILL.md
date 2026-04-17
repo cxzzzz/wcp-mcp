@@ -11,8 +11,8 @@ The wcp-mcp server exposes WCP (Waveform Control Protocol) viewer controls as MC
 
 1. `connect_viewer(viewer, host, port)` — connect to a running viewer
 2. `load_waveform(path)` — load a VCD/FST/GHW file
-3. `add_signals(variables)` / `add_items(items)` — add signals to display
-4. `get_item_list()` + `get_item_info(ids)` — inspect what's displayed
+3. `add_signals(variables)` / `add_items(items)` — add signals to display (returns `{id, name, type}` for each signal)
+4. `get_item_info()` — inspect all displayed items (omit `ids` to query everything)
 
 Default ports: Surfer **54321**, VaporView **54322**, GTKWave **8765**
 
@@ -44,10 +44,15 @@ Signal naming conventions differ across viewers, especially for array elements (
 WCP has no "list all signals" or "search signals" command. To discover the naming convention:
 
 1. Use `add_items` with a known scope path and `recursive=true`
-2. Call `get_item_info` on the returned IDs to see signal names
-3. The names in the response reveal the viewer's convention
+2. The return value includes `{id, name, type}` for each added signal — the `name` field reveals the viewer's naming convention
 
 Example: adding `TOP.NonBlockingICache` recursively on GTKWave shows names like `storage_tagRams_0[10][21:0]`, revealing the double-bracket format.
+
+### Return value format
+
+`add_signals`, `add_items`, and `add_scope` all return a list of `{id, name, type}` objects instead of bare ID lists, so you can immediately see which ID corresponds to which signal without a separate `get_item_info` call.
+
+`get_item_info` can be called without `ids` to return info for all currently displayed items.
 
 ## Viewer-Specific Behavior
 
@@ -57,6 +62,8 @@ Example: adding `TOP.NonBlockingICache` recursively on GTKWave shows names like 
 - **`add_items` allows duplicate signal additions** — adding the same signal twice creates two entries. No deduplication.
 - **`add_markers` is not implemented** — use `set_marker` instead.
 - **`get_viewer_state`** is the most reliable query on VaporView — returns marker times, zoom, scroll position, and displayed signal names with IDs.
+- **`remove_items` may not work for some signals** — due to a VaporView bug where extension-side and webview-side state can desync. If `remove_items` fails, use `clear()` as a workaround.
+- **`clear()` uses shutdown+reload internally** — VaporView's native `clear` doesn't work, so the backend shuts down the document and reloads the waveform. This is transparent to the user.
 
 ### Surfer
 
@@ -71,7 +78,15 @@ Example: adding `TOP.NonBlockingICache` recursively on GTKWave shows names like 
 - **String IDs** — item IDs are strings like `"T1"`, `"T10"` for signals and `"M1"` for markers, not integers. The MCP tools accept both `int | str` for ID parameters.
 - **No `add_scope`** — use `add_items` with a scope path and `recursive=true` instead.
 - **No `set_cursor`** or **`shutdown`** — these features are not available in GTKWave's WCP implementation.
-- **`zoom_to_fit` requires `viewport_idx`** — always pass `0`.
+- **Invalid IDs can crash the connection** — querying `get_item_info` with a non-existent ID causes GTKWave to close the connection. Always use IDs from `get_item_list` or `add_items` responses.
+
+## Connection Recovery
+
+If a command returns "Not connected to a viewer" or "Connection lost", the viewer likely crashed or closed the connection. Recovery steps:
+
+1. `connect_viewer(viewer, port)` — reconnect
+2. `load_waveform(path)` — reload the waveform
+3. Re-add any signals you were viewing
 
 ## Typical Workflows
 
@@ -80,8 +95,7 @@ Example: adding `TOP.NonBlockingICache` recursively on GTKWave shows names like 
 ```
 connect_viewer("surfer", port=54321)
 load_waveform("/path/to/wave.vcd")
-add_items(["TOP"], recursive=true)        # add everything
-get_item_info(<ids>)                       # see signal names → discover naming convention
+add_items(["TOP"], recursive=true)        # returns {id, name, type} for each signal
 clear()                                    # start over with specific signals
 add_signals(["TOP.cpu.alu.result"])        # add what you need
 ```
