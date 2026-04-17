@@ -21,13 +21,28 @@ Always call `viewer_status()` after connecting to see which commands are availab
 ## Command Compatibility
 
 ### Universal (all three viewers)
-`load_waveform`, `reload_waveform`, `add_signals`, `add_items`, `remove_items`, `get_item_list`, `get_item_info`, `set_viewport_to`, `set_viewport_range`, `zoom_to_fit`, `focus_item`, `set_item_color`, `clear`, `add_markers`
+`load_waveform`, `reload_waveform`, `add_signals`, `add_items`, `remove_items`, `get_item_list`, `get_item_info`, `set_viewport_to`, `set_viewport_range`, `zoom_to_fit`, `focus_item`, `set_item_color`, `clear`
+
+### Surfer + GTKWave (not VaporView)
+`add_markers`
 
 ### Surfer only
 `add_scope`, `set_cursor`, `shutdown_viewer`
 
 ### VaporView only
 `get_viewer_state`, `get_values_at_time`, `set_marker`, `get_marker`, `set_value_format`
+
+### add_signals vs add_items
+
+Both add signals to the viewer. The difference:
+- **`add_signals(variables)`** — takes a list of signal names. Semantically clear: you're adding signals by name.
+- **`add_items(items, recursive)`** — takes a list of signal **or scope** paths. Supports `recursive=true` to expand scopes into all their signals. Use this when you want to add an entire scope at once.
+
+In practice, `add_items` is the more flexible tool. Both return `[{id, name, type}]` for each added signal.
+
+### Markers appear in item queries
+
+Markers added via `add_markers` or `set_marker` show up in `get_item_list` and `get_item_info` results alongside signals. If you need to distinguish markers from signals, check the `type` field in `get_item_info` output.
 
 ### Signal Naming — The Biggest Gotcha
 
@@ -62,7 +77,7 @@ Example: adding `TOP.NonBlockingICache` recursively on GTKWave shows names like 
 - **`add_items` allows duplicate signal additions** — adding the same signal twice creates two entries. No deduplication.
 - **`add_markers` is not implemented** — use `set_marker` instead.
 - **`get_viewer_state`** is the most reliable query on VaporView — returns marker times, zoom, scroll position, and displayed signal names with IDs.
-- **`remove_items` may not work for some signals** — due to a VaporView bug where extension-side and webview-side state can desync. If `remove_items` fails, use `clear()` as a workaround.
+- **`remove_items` may not work for some signals** — due to a VaporView bug where extension-side and webview-side state can desync. If `remove_items` fails, use `clear()` as a workaround. After removing items, previously used IDs may be recycled and refer to different entities — do not cache IDs across remove operations.
 - **`clear()` uses shutdown+reload internally** — VaporView's native `clear` doesn't work, so the backend shuts down the document and reloads the waveform. This is transparent to the user.
 
 ### Surfer
@@ -79,6 +94,7 @@ Example: adding `TOP.NonBlockingICache` recursively on GTKWave shows names like 
 - **No `add_scope`** — use `add_items` with a scope path and `recursive=true` instead.
 - **No `set_cursor`** or **`shutdown`** — these features are not available in GTKWave's WCP implementation.
 - **Invalid IDs can crash the connection** — querying `get_item_info` with a non-existent ID causes GTKWave to close the connection. Always use IDs from `get_item_list` or `add_items` responses.
+- **`name` field returns bare leaf names** — `get_item_info` and `add_items` responses show only the leaf signal name without hierarchy (e.g., `clk` instead of `TOP.cpu.clk`). To identify which scope a signal belongs to, you need to track it yourself from the `add_items` call or use `add_signals` with full paths.
 
 ## Connection Recovery
 
